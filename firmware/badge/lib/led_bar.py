@@ -3,6 +3,7 @@
 import asyncio as aio
 from collections import deque
 import sys
+import time
 
 if sys.platform == "esp32":
     import machine
@@ -13,6 +14,12 @@ else:
 
 NUM_LEDS   = 8
 WS2812_PIN = 38
+
+# Battery: the bar goes dark this long after the last button press or wake().
+# The colors are kept and come back on the next press. Apps call leds.wake()
+# to show news (for example a new session that needs you) for the same time.
+IDLE_OFF_MS = 3000
+_IDLE_POLL_MS = 100   # how often the bar checks for that while no sequence runs
 
 ## 64 Apps should be enough for anyone (TM)
 MENU_BACKGROUND_COLORS  = [(2,1,0), (0,1,1), (2,0,1), (3,0,0), (0,2,0), (0,0,1)]
@@ -32,6 +39,9 @@ class LedBar:
             for i in range(NUM_LEDS):
                 self.leds.append([0, 0, 0])
         self.output = []
+        self._active_ms = time.ticks_ms() if hasattr(time, "ticks_ms") else 0
+        self._sent = None                        # bytes the LEDs show now
+        self._dark = bytes(NUM_LEDS * 3)
 
         # LED pattern sequencer
         self.sequence_func = None
@@ -49,10 +59,45 @@ class LedBar:
     def __str__(self) -> str:
         return ":".join(f"{l[0]}.{l[1]}.{l[2]}" for l in self.leds)
 
+    def wake(self):
+        """Activity (a button press, or news worth showing): light the bar
+        again with its current colors for IDLE_OFF_MS."""
+        self._active_ms = time.ticks_ms()
+        self._out()
+
+    def lit(self) -> bool:
+        """False once the bar went dark to save battery."""
+        if sys.platform != "esp32":
+            return True
+        return time.ticks_diff(time.ticks_ms(), self._active_ms) < IDLE_OFF_MS
+
+    def _out(self):
+        """Send the colors to the LEDs, or all off while idle. Sends nothing
+        when the LEDs already show that: an app may write the same colors
+        every few ms."""
+        if sys.platform != "esp32":
+            return
+        np = self.leds
+        if self.lit():
+            want = bytes(np.buf)
+        elif self._sent is self._dark:
+            return   # already dark: no work at all
+        else:
+            want = self._dark
+        if want == self._sent:
+            return
+        try:
+            machine.bitstream(np.pin, 0, np.timing, want)   # what NeoPixel.write() does
+        except AttributeError:   # a NeoPixel without those attributes
+            colors, np.buf = np.buf, bytearray(want)
+            np.write()
+            np.buf = colors
+        self._sent = self._dark if want == self._dark else want
+
     def set(self, value: list[tuple[int, int, int] | list[int]]):
         for i, led in enumerate(value):
             self.leds[i] = led
-        self.leds.write()
+        self.write()
 
     def set_sequence(self, fn):
         """Sets a sequence to set to the LED bar.
@@ -88,23 +133,26 @@ class LedBar:
         self.sequence_func = None
         self._sequence_updated.set()
 
-    def fill(self, val):
+    def _fill_buffer(self, val):
         if neopixel:
             self.leds.fill(val)
         else:
             for i in range(NUM_LEDS):
                 self.leds[i] = val
-        self.leds.write()
+
+    def fill(self, val):
+        self._fill_buffer(val)
+        self.write()
 
     def clear(self):
-        self.leds.fill((0,0,0))
-        self.leds.write()
+        self._fill_buffer((0, 0, 0))
+        self.write()
 
 
     def write(self):
-        """Write the buffered values out to the actual LEDs"""
+        """Write the buffered values out to the actual LEDs (dark while idle)"""
         if sys.platform == "esp32":
-            self.leds.write()  # pyright: ignore[reportAttributeAccessIssue]
+            self._out()
         return [(led[0], led[1], led[2]) for led in self.leds]
 
     async def update(self):
@@ -116,13 +164,13 @@ class LedBar:
                 elif self.sequence_func is None:
                     sequence_generator = None
                 self._sequence_updated.clear()
-            sleep_ms: int = 1
+            sleep_ms: int = _IDLE_POLL_MS
             if not self.sequence_paused and sequence_generator:
                 for new_leds, sleep_ms in sequence_generator:
                     for idx, led in enumerate(new_leds):
                         self.leds[idx] = led
                     if sys.platform == "esp32":
-                        self.leds.write()  # pyright: ignore[reportAttributeAccessIssue]
+                        self._out()
                         await aio.sleep_ms(int(sleep_ms))
                     else:  # Running in cpython
                         await aio.sleep(sleep_ms / 1000.0)
@@ -131,6 +179,7 @@ class LedBar:
             else:
                 if sys.platform == "esp32":
                     await aio.sleep_ms(sleep_ms)
+                    self._out()   # goes dark once the bar has been idle long enough
                 else:  # Running in cpython, sleep takes float(s)
                     await aio.sleep(sleep_ms / 1000.0)
 
@@ -207,8 +256,10 @@ class LedBar:
         return self
 
     def menu_display(self, app_index, total_number_apps):
+        # The app switcher calls this every 10 ms: build the colors in the
+        # buffer and write once (write() skips it when nothing changed).
         self.pause()
-        self.clear()
+        self._fill_buffer((0, 0, 0))
 
         ## Each page of NUM_LEDS apps gets its own color. With more apps than
         ## colors the palette wraps around, so any number of apps is usable.
@@ -218,7 +269,7 @@ class LedBar:
 
         ## Full fill if the page is filled
         if current_page < total_number_apps // NUM_LEDS:
-            self.fill(MENU_BACKGROUND_COLORS[palette_idx])
+            self._fill_buffer(MENU_BACKGROUND_COLORS[palette_idx])
         else:
             ## fill only up until the number of apps
             for i in range(total_number_apps % NUM_LEDS):
@@ -230,7 +281,7 @@ class LedBar:
     def submenu_display(self, item_index):
         ## Single LED in submenus
         self.pause()
-        self.clear()
+        self._fill_buffer((0, 0, 0))
         ## Different single LED color for every menu page (wraps like the menu)
         palette_idx = (item_index // NUM_LEDS) % len(SUBMENU_SELECTED_COLORS)
         self.leds[item_index % NUM_LEDS] = SUBMENU_SELECTED_COLORS[palette_idx]

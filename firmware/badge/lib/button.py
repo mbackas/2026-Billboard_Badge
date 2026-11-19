@@ -63,12 +63,19 @@ UserB = Button(USER_B_PIN, "User B")
 Boot = Button(BOOT_PIN, "Boot")
 
 
+SCAN_MS = 10  # a press lasts far longer; every 1 ms only kept the CPU awake
+
+
 async def scan():
-    """Scan buttons and update persisted state"""
+    """Scan buttons and update persisted state. A pressed button lights the LED bar."""
+    from lib.led_bar import leds
+
+    buttons = (MenuMinus, MenuPlus, UserA, UserB, Boot)
     while True:
-        MenuMinus.scan()
-        MenuPlus.scan()
-        UserA.scan()
-        UserB.scan()
-        Boot.scan()
-        await aio.sleep_ms(1)
+        down = False
+        for b in buttons:
+            b.scan()
+            down = down or b.value
+        if down:
+            leds.wake()
+        await aio.sleep_ms(SCAN_MS)
