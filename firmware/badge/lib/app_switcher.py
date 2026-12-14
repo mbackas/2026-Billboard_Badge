@@ -11,6 +11,21 @@ from lib.led_bar import leds
 
 # MENU_TIMEOUT_MILLISECONDS = 1000
 
+MENU_ROWS = 10  # app names on screen at once; longer lists scroll with the cursor
+
+
+def _menu_screen():
+    """The on-screen app menu. It borrows the Updater's screen (badgeota/screen.py),
+    which draws with a partial refresh (~0.6 s) and never blocks. Without the
+    Updater installed, the LED bar alone shows where the cursor is."""
+    try:
+        from badgeota.screen import Screen
+
+        return Screen()
+    except Exception as exc:
+        print(f"App menu: LED bar only ({exc!r})")
+        return None
+
 
 APPMOD_DENYLIST = {
     "__init__",
@@ -25,6 +40,9 @@ class AppSwitcher:
         self.active_idx = initial_idx
         self.selecting_mode = True
         self.selection_idx = initial_idx
+        self._menu = None  # the on-screen menu, made on first use
+        self._menu_tried = False
+        self._menu_shown = None  # the selection the screen shows (None: not shown)
 
         # Discover and load apps
         app_mods = []
@@ -89,6 +107,8 @@ class AppSwitcher:
                
                 ## Display current app from all installed apps
                 leds.menu_display(self.selection_idx, len(self.apps))
+                if hasattr(leds, "wake"):
+                    leds.wake()  # the bar is the menu's cursor: keep it lit while here
 
                 if MenuPlus.pressed():
                     self.selection_idx = (self.selection_idx + 1) % len(self.apps)
@@ -100,8 +120,11 @@ class AppSwitcher:
                     print(
                         f"Selected app {self.selection_idx}: {self.apps[self.selection_idx].name}"
                     )
+                if self._menu_shown != self.selection_idx:
+                    self._show_menu()
                 if UserA.pressed() or UserB.pressed():
                     print(f"Switching to {self.apps[self.selection_idx].name}")
+                    await self._close_menu()  # the app gets the panel back
                     self.active_idx = self.selection_idx
                     self.apps[self.active_idx].launched = True
                     leds.clear_sequence()
@@ -120,6 +143,36 @@ class AppSwitcher:
                 await self.apps[self.active_idx].arun()
                 await aio.sleep_ms(0)
                 self.apps[self.active_idx].launched = False
+
+
+    def _show_menu(self):
+        """Put the app list on screen, cursor on the selection. Never blocks."""
+        self._menu_shown = self.selection_idx
+        if not self._menu_tried:
+            self._menu_tried = True
+            self._menu = _menu_screen()
+        if self._menu is None:
+            return
+        n, sel = len(self.apps), self.selection_idx
+        top = max(0, min(sel - MENU_ROWS // 2, n - MENU_ROWS))
+        lines = []
+        for idx in range(top, min(top + MENU_ROWS, n)):
+            lines.append(("> " if idx == sel else "    ") + self.apps[idx].name)
+        lines += ["", "Menu +/-: move      A or B: open"]
+        try:
+            self._menu.show("Apps", lines)
+        except Exception as exc:
+            print("App menu failed:")
+            sys.print_exception(exc)
+            self._menu = None
+
+    async def _close_menu(self):
+        self._menu_shown = None
+        if self._menu is not None:
+            try:
+                await self._menu.stop()
+            except Exception as exc:
+                sys.print_exception(exc)
 
 
 switcher = AppSwitcher()
